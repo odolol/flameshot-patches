@@ -1,4 +1,6 @@
-# Flameshot Patches
+# literally everything here is vibe coded with chatgpt and the documentation was written by qwen and edited by chatgpt LOL
+
+Flameshot Patches
 
 Unofficial patches for [Flameshot](https://github.com/flameshot-org/flameshot):
 
