@@ -1,0 +1,532 @@
+From 133025e647d07c48898ab5fa7916d60a62171b6e Mon Sep 17 00:00:00 2001
+From: odolol <362825437+odolol@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 21:07:52 -0500
+Subject: [PATCH] Add Smart Erase as an edge-matching rectangle annotation
+
+Match ShareX v22.5.0 SmartEraserAnnotation.ConfigureFill and its source-image press sample. Keep a one-dimensional fill in layer history and render through the standard capture/export path.
+---
+ data/graphics.qrc                         |   2 +
+ data/img/material/black/smart-erase.svg   |   3 +
+ data/img/material/white/smart-erase.svg   |   3 +
+ src/tools/CMakeLists.txt                  |   1 +
+ src/tools/capturetool.h                   |   1 +
+ src/tools/smarterase/smarterasefill.cpp   |  52 ++++++++++
+ src/tools/smarterase/smarterasefill.h     |  15 +++
+ src/tools/smarterase/smarterasetool.cpp   |  90 +++++++++++++++++
+ src/tools/smarterase/smarterasetool.h     |  38 +++++++
+ src/tools/toolfactory.cpp                 |   2 +
+ src/utils/confighandler.cpp               |   1 +
+ src/widgets/capture/capturetoolbutton.cpp |   2 +
+ src/widgets/capture/capturewidget.cpp     |   7 ++
+ tests/smarterase/CMakeLists.txt           |  20 ++++
+ tests/smarterase/check.cpp                | 115 ++++++++++++++++++++++
+ 15 files changed, 352 insertions(+)
+ create mode 100644 data/img/material/black/smart-erase.svg
+ create mode 100644 data/img/material/white/smart-erase.svg
+ create mode 100644 src/tools/smarterase/smarterasefill.cpp
+ create mode 100644 src/tools/smarterase/smarterasefill.h
+ create mode 100644 src/tools/smarterase/smarterasetool.cpp
+ create mode 100644 src/tools/smarterase/smarterasetool.h
+ create mode 100644 tests/smarterase/CMakeLists.txt
+ create mode 100644 tests/smarterase/check.cpp
+
+diff --git a/data/graphics.qrc b/data/graphics.qrc
+index a43024e4ef1a2795ab2dd1a3b31609eb321834a5..65db244f0d13882afccd128fc8248a4ee7e3f403 100644
+--- a/data/graphics.qrc
++++ b/data/graphics.qrc
+@@ -38,6 +38,7 @@
+         <file>img/material/black/pencil.svg</file>
+         <file>img/material/black/pin.svg</file>
+         <file>img/material/black/pixelate.svg</file>
++        <file>img/material/black/smart-erase.svg</file>
+         <file>img/material/black/redo-variant.svg</file>
+         <file>img/material/black/rightalign.svg</file>
+         <file>img/material/black/size_indicator.svg</file>
+@@ -83,6 +84,7 @@
+         <file>img/material/white/pencil.svg</file>
+         <file>img/material/white/pin.svg</file>
+         <file>img/material/white/pixelate.svg</file>
++        <file>img/material/white/smart-erase.svg</file>
+         <file>img/material/white/plus.svg</file>
+         <file>img/material/white/redo-variant.svg</file>
+         <file>img/material/white/rightalign.svg</file>
+diff --git a/data/img/material/black/smart-erase.svg b/data/img/material/black/smart-erase.svg
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ea2d56d3c316171046afc6951329bda4b65c1d7
+--- /dev/null
++++ b/data/img/material/black/smart-erase.svg
+@@ -0,0 +1,3 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
++  <path fill="black" fill-rule="evenodd" d="M2 13 13 2l9 9-8 8h7v2H10zm3 0 6 6h1l4-4-6-6z"/>
++</svg>
+diff --git a/data/img/material/white/smart-erase.svg b/data/img/material/white/smart-erase.svg
+new file mode 100644
+index 0000000000000000000000000000000000000000..c18cab7b0599fb4958caaa7378f7b388f16feebf
+--- /dev/null
++++ b/data/img/material/white/smart-erase.svg
+@@ -0,0 +1,3 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
++  <path fill="white" fill-rule="evenodd" d="M2 13 13 2l9 9-8 8h7v2H10zm3 0 6 6h1l4-4-6-6z"/>
++</svg>
+diff --git a/src/tools/CMakeLists.txt b/src/tools/CMakeLists.txt
+index ed8de18bb2312f0c0a1935a09a10ce1f04255490..499b3b16b44dd4cecebd7e30baf1ca2581a564eb 100644
+--- a/src/tools/CMakeLists.txt
++++ b/src/tools/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ target_sources(flameshot PRIVATE arrow/arrowtool.h arrow/arrowtool.cpp)
+ target_sources(flameshot PRIVATE pixelate/pixelatetool.h pixelate/pixelatetool.cpp)
++target_sources(flameshot PRIVATE smarterase/smarterasetool.cpp smarterase/smarterasefill.cpp)
+ target_sources(flameshot PRIVATE circle/circletool.h circle/circletool.cpp)
+ target_sources(flameshot PRIVATE circlecount/circlecounttool.h circlecount/circlecounttool.cpp)
+ target_sources(flameshot PRIVATE copy/copytool.h copy/copytool.cpp)
+diff --git a/src/tools/capturetool.h b/src/tools/capturetool.h
+index 337299ef66d3e67f89b3d2f5ba28f592b949444b..20669615cb0a294c36058886bbcd06d1a04e49fd 100644
+--- a/src/tools/capturetool.h
++++ b/src/tools/capturetool.h
+@@ -52,6 +52,7 @@ public:
+         TYPE_INVERT = 22,
+         TYPE_ACCEPT = 23,
+         TYPE_CANCEL = 24,
++        TYPE_SMART_ERASE = 25,
+     };
+     Q_ENUM(Type);
+ 
+diff --git a/src/tools/smarterase/smarterasefill.cpp b/src/tools/smarterase/smarterasefill.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2dcf0e6afc8ea6cbc5578f90463a0d19afa5d831
+--- /dev/null
++++ b/src/tools/smarterase/smarterasefill.cpp
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "smarterasefill.h"
++#include <cmath>
++
++void SmartEraseFill::samplePress(const QImage& source, QPointF pixel)
++{
++    if (source.isNull())
++        return;
++    // ShareX Math.Round uses ties-to-even, and an out-of-range sample uses
++    // the origin on BOTH axes. Its #RRGGBB fallback discards sample alpha.
++    QPoint point(int(std::nearbyint(pixel.x())), int(std::nearbyint(pixel.y())));
++    fallback = source.pixelColor(source.rect().contains(point) ? point : QPoint());
++    fallback.setAlpha(255);
++}
++
++void SmartEraseFill::resolve(const QImage& source, QRectF pixelBounds)
++{
++    strip = {};
++    const QRect bounds = pixelBounds.toAlignedRect().intersected(source.rect());
++    if (bounds.isEmpty())
++        return;
++    // Prefer identical columns, even if the opposing rows also match.
++    for (bool columns : { true, false }) {
++        int length = columns ? bounds.height() : bounds.width();
++        auto sample = [&](int i, bool opposite) {
++            int x = columns ? (opposite ? bounds.right() : bounds.left()) : bounds.left() + i;
++            int y = columns ? bounds.top() + i : (opposite ? bounds.bottom() : bounds.top());
++            return source.pixelColor(x, y).rgba();
++        };
++        int i = 0;
++        while (i < length && sample(i, false) == sample(i, true))
++            ++i;
++        if (i != length)
++            continue;
++        strip = QImage(columns ? 1 : length, columns ? length : 1, QImage::Format_ARGB32);
++        for (i = 0; i < length; ++i)
++            strip.setPixel(columns ? 0 : i, columns ? i : 0, sample(i, false));
++        return;
++    }
++}
++
++void SmartEraseFill::paint(QPainter& painter, QRectF target) const
++{
++    if (strip.isNull()) {
++        painter.fillRect(target, fallback);
++    } else {
++        painter.save();
++        painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
++        painter.drawImage(target, strip, strip.rect());
++        painter.restore();
++    }
++}
+diff --git a/src/tools/smarterase/smarterasefill.h b/src/tools/smarterase/smarterasefill.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e9a0d469409d041d97e921e755e45f989271781
+--- /dev/null
++++ b/src/tools/smarterase/smarterasefill.h
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <QImage>
++#include <QPainter>
++
++struct SmartEraseFill
++{
++    QColor fallback{ 255, 0, 0, 128 };
++    QImage strip;
++
++    void samplePress(const QImage& source, QPointF pixel);
++    void resolve(const QImage& source, QRectF pixelBounds);
++    void paint(QPainter& painter, QRectF target) const;
++};
+diff --git a/src/tools/smarterase/smarterasetool.cpp b/src/tools/smarterase/smarterasetool.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a9e0d69ea40aadde9dd7c21026f36b15446a2b0
+--- /dev/null
++++ b/src/tools/smarterase/smarterasetool.cpp
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "smarterasetool.h"
++#include <QGuiApplication>
++
++QIcon SmartEraseTool::icon(const QColor& background, bool) const
++{
++    return QIcon(iconPath(background) + "smart-erase.svg");
++}
++
++CaptureTool* SmartEraseTool::copy(QObject* parent)
++{
++    auto* tool = new SmartEraseTool(parent);
++    copyParams(this, tool);
++    tool->m_fill = m_fill;
++    tool->m_scale = m_scale;
++    tool->m_canvas = m_canvas;
++    tool->m_finishedRelativeBounds = m_finishedRelativeBounds;
++    return tool;
++}
++
++QRectF SmartEraseTool::bounds() const
++{
++    const auto [start, end] = points();
++    if (!m_finishedRelativeBounds.isEmpty())
++        return m_finishedRelativeBounds.translated(start);
++    return QRectF(QPointF(start), QPointF(end)).normalized()
++      .intersected(QRectF(QPointF(), m_canvas));
++}
++
++QRect SmartEraseTool::boundingRect() const
++{
++    return bounds().toAlignedRect();
++}
++
++bool SmartEraseTool::isValid() const
++{
++    const QSizeF size = bounds().size() * m_scale;
++    return !size.isEmpty() && qMax(size.width(), size.height()) >= 5;
++}
++
++void SmartEraseTool::drawStart(const CaptureContext& context)
++{
++    AbstractTwoPointTool::drawStart(context);
++    m_lastPointer = context.mousePos;
++    m_source = context.origScreenshot.toImage();
++    m_scale = context.origScreenshot.devicePixelRatio();
++    m_canvas = context.origScreenshot.deviceIndependentSize();
++    QPointF press(qBound(0., qreal(context.mousePos.x()), m_canvas.width()),
++                  qBound(0., qreal(context.mousePos.y()), m_canvas.height()));
++    m_fill.samplePress(m_source, press * m_scale);
++}
++
++void SmartEraseTool::drawMove(const QPoint& point)
++{
++    QPoint end = point;
++    if (QGuiApplication::keyboardModifiers().testFlag(Qt::ShiftModifier)) {
++        QPoint delta = point - points().first;
++        int side = qMax(qAbs(delta.x()), qAbs(delta.y()));
++        end = points().first + QPoint(delta.x() < 0 ? -side : side,
++                                       delta.y() < 0 ? -side : side);
++    }
++    AbstractTwoPointTool::drawMove(end);
++    m_lastPointer = point;
++    QRectF area = bounds();
++    m_fill.resolve(m_source, QRectF(area.topLeft() * m_scale, area.size() * m_scale));
++}
++
++void SmartEraseTool::drawMoveWithAdjustment(const QPoint& point)
++{
++    move(points().first + point - m_lastPointer);
++    m_lastPointer = point;
++}
++
++void SmartEraseTool::drawEnd(const QPoint&)
++{
++    QRectF area = bounds();
++    m_finishedRelativeBounds = area.translated(-points().first);
++    m_fill.resolve(m_source, QRectF(area.topLeft() * m_scale, area.size() * m_scale));
++    m_source = {};
++}
++
++void SmartEraseTool::process(QPainter& painter, const QPixmap&)
++{
++    m_fill.paint(painter, bounds());
++}
++
++void SmartEraseTool::drawSearchArea(QPainter& painter, const QPixmap&)
++{
++    painter.fillRect(bounds(), Qt::black);
++}
+diff --git a/src/tools/smarterase/smarterasetool.h b/src/tools/smarterase/smarterasetool.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d987a00b26086d68ba2ab7b8441fadc4cf1ed232
+--- /dev/null
++++ b/src/tools/smarterase/smarterasetool.h
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include "smarterasefill.h"
++#include "tools/abstracttwopointtool.h"
++
++class SmartEraseTool : public AbstractTwoPointTool
++{
++    Q_OBJECT
++public:
++    using AbstractTwoPointTool::AbstractTwoPointTool;
++    Type type() const override { return TYPE_SMART_ERASE; }
++    QIcon icon(const QColor& background, bool) const override;
++    QString name() const override { return tr("Smart Erase"); }
++    QString description() const override { return tr("Cover a rectangle using matching edges or the starting pixel."); }
++    CaptureTool* copy(QObject* parent) override;
++    void drawStart(const CaptureContext& context) override;
++    void drawMove(const QPoint& point) override;
++    void drawMoveWithAdjustment(const QPoint& point) override;
++    void drawEnd(const QPoint&) override;
++    QRect boundingRect() const override;
++    bool isValid() const override;
++    void process(QPainter& painter, const QPixmap&) override;
++    void drawSearchArea(QPainter& painter, const QPixmap&) override;
++    void paintMousePreview(QPainter&, const CaptureContext&) override {}
++    void pressed(CaptureContext&) override {}
++    void onColorChanged(const QColor&) override {}
++    void onSizeChanged(int) override {}
++
++private:
++    QRectF bounds() const;
++    SmartEraseFill m_fill;
++    QImage m_source;
++    QSizeF m_canvas;
++    qreal m_scale = 1;
++    QPoint m_lastPointer;
++    QRectF m_finishedRelativeBounds;
++};
+diff --git a/src/tools/toolfactory.cpp b/src/tools/toolfactory.cpp
+index 785c01f4c4bea396ac23cbaad4be7712629fb856..0f953c3456416a54066f15288937af6048301bce 100644
+--- a/src/tools/toolfactory.cpp
++++ b/src/tools/toolfactory.cpp
+@@ -19,6 +19,7 @@
+ #include "tools/pencil/penciltool.h"
+ #include "tools/pin/pintool.h"
+ #include "tools/pixelate/pixelatetool.h"
++#include "tools/smarterase/smarterasetool.h"
+ #include "tools/rectangle/rectangletool.h"
+ #include "tools/redo/redotool.h"
+ #include "tools/save/savetool.h"
+@@ -58,6 +59,7 @@ CaptureTool* ToolFactory::CreateTool(CaptureTool::Type t, QObject* parent)
+         if_TYPE_return_TOOL(TYPE_OPEN_APP, AppLauncher);
+ #endif
+         if_TYPE_return_TOOL(TYPE_PIXELATE, PixelateTool);
++        if_TYPE_return_TOOL(TYPE_SMART_ERASE, SmartEraseTool);
+         if_TYPE_return_TOOL(TYPE_REDO, RedoTool);
+         if_TYPE_return_TOOL(TYPE_PIN, PinTool);
+         if_TYPE_return_TOOL(TYPE_TEXT, TextTool);
+diff --git a/src/utils/confighandler.cpp b/src/utils/confighandler.cpp
+index 4fe3b73a5a683589b21c2bd11b0f52c7ec638603..38377c4c25b9cd3c7cc1da9ca56077ffefcc8c06 100644
+--- a/src/utils/confighandler.cpp
++++ b/src/utils/confighandler.cpp
+@@ -179,6 +179,7 @@ static QMap<QString, QSharedPointer<KeySequence>> recognizedShortcuts = {
+     SHORTCUT("TYPE_OPEN_APP"            ,   "Ctrl+O"                ),
+ #endif
+     SHORTCUT("TYPE_PIXELATE"            ,   "B"                     ),
++    SHORTCUT("TYPE_SMART_ERASE"         ,   "W"                     ),
+     SHORTCUT("TYPE_INVERT"              ,   "I"                     ),
+     SHORTCUT("TYPE_REDO"                ,   "Ctrl+Shift+Z"          ),
+     SHORTCUT("TYPE_TEXT"                ,   "T"                     ),
+diff --git a/src/widgets/capture/capturetoolbutton.cpp b/src/widgets/capture/capturetoolbutton.cpp
+index 2a3eaaf9a16174e215c260c27940f6ccf3504549..4e12a4987389afc9516ea761d5dc8c99b335986c 100644
+--- a/src/widgets/capture/capturetoolbutton.cpp
++++ b/src/widgets/capture/capturetoolbutton.cpp
+@@ -138,6 +138,7 @@ static std::map<CaptureTool::Type, int> buttonTypeOrder
+       { CaptureTool::TYPE_MARKER, 6 }, { CaptureTool::TYPE_TEXT, 7 },
+       { CaptureTool::TYPE_PIXELATE, 8 }, { CaptureTool::TYPE_INVERT, 9 },
+       { CaptureTool::TYPE_CIRCLECOUNT, 10 },
++      { CaptureTool::TYPE_SMART_ERASE, 11 },
+       { CaptureTool::TYPE_MOVESELECTION, 12 }, { CaptureTool::TYPE_UNDO, 13 },
+       { CaptureTool::TYPE_REDO, 14 }, { CaptureTool::TYPE_COPY, 15 },
+       { CaptureTool::TYPE_SAVE, 16 },
+@@ -169,6 +170,7 @@ QList<CaptureTool::Type> CaptureToolButton::iterableButtonTypes = {
+     CaptureTool::TYPE_RECTANGLE,     CaptureTool::TYPE_CIRCLE,
+     CaptureTool::TYPE_MARKER,        CaptureTool::TYPE_TEXT,
+     CaptureTool::TYPE_CIRCLECOUNT,   CaptureTool::TYPE_PIXELATE,
++    CaptureTool::TYPE_SMART_ERASE,
+     CaptureTool::TYPE_INVERT,        CaptureTool::TYPE_MOVESELECTION,
+     CaptureTool::TYPE_UNDO,          CaptureTool::TYPE_REDO,
+     CaptureTool::TYPE_COPY,          CaptureTool::TYPE_SAVE,
+diff --git a/src/widgets/capture/capturewidget.cpp b/src/widgets/capture/capturewidget.cpp
+index f4fc7ac315f7181c6d14fa07d1fc28730761e006..a33f894c0f78fd6c68334dd91590ec0e13b3d649 100644
+--- a/src/widgets/capture/capturewidget.cpp
++++ b/src/widgets/capture/capturewidget.cpp
+@@ -889,6 +889,13 @@ void CaptureWidget::mousePressEvent(QMouseEvent* e)
+         m_panel->setActiveLayer(-1);
+     }
+     if (e->button() == Qt::RightButton) {
++        if (m_activeTool && m_mouseIsClicked &&
++            m_activeTool->type() == CaptureTool::TYPE_SMART_ERASE) {
++            updateTool(m_activeTool);
++            releaseActiveTool();
++            m_mouseIsClicked = false;
++            return;
++        }
+         if (m_activeTool && m_activeTool->editMode()) {
+             return;
+         }
+diff --git a/tests/smarterase/CMakeLists.txt b/tests/smarterase/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..49e7f0d66f3518ce2a43fc2acd8c0aa1d3d33d9f
+--- /dev/null
++++ b/tests/smarterase/CMakeLists.txt
+@@ -0,0 +1,20 @@
++cmake_minimum_required(VERSION 3.22)
++project(smart_erase_tests LANGUAGES CXX)
++find_package(Qt6 REQUIRED COMPONENTS Widgets)
++set(CMAKE_AUTOMOC ON)
++set(src ../../src)
++add_executable(check-smart-erase check.cpp
++    ${src}/core/capturerequest.cpp
++    ${src}/tools/capturecontext.cpp
++    ${src}/tools/capturetool.h
++    ${src}/tools/abstracttwopointtool.cpp
++    ${src}/tools/smarterase/smarterasetool.cpp
++    ${src}/tools/smarterase/smarterasefill.cpp
++    ${src}/utils/colorutils.cpp
++    ${src}/utils/pathinfo.cpp)
++target_compile_features(check-smart-erase PRIVATE cxx_std_20)
++target_compile_definitions(check-smart-erase PRIVATE APP_PREFIX="")
++target_include_directories(check-smart-erase PRIVATE ${src})
++target_link_libraries(check-smart-erase PRIVATE Qt6::Widgets)
++enable_testing()
++add_test(NAME smart-erase COMMAND check-smart-erase)
+diff --git a/tests/smarterase/check.cpp b/tests/smarterase/check.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b2d9a5e6a74643677bb63a57784be667d6f57e6
+--- /dev/null
++++ b/tests/smarterase/check.cpp
+@@ -0,0 +1,115 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "tools/smarterase/smarterasetool.h"
++#include <QApplication>
++#include <QBuffer>
++#include <QElapsedTimer>
++#include <memory>
++
++static void check(bool value, const char* message)
++{
++    if (!value)
++        qFatal("Smart Erase: %s", message);
++}
++
++static void checkLayer(qreal scale, bool columns)
++{
++    QImage clean(48, 48, QImage::Format_RGB32);
++    for (int y = 0; y < clean.height(); ++y) {
++        for (int x = 0; x < clean.width(); ++x) {
++            int value = columns ? y : x;
++            clean.setPixel(x, y, qRgb(value, 70, value * 2));
++        }
++    }
++    QImage source = clean;
++    QPainter text(&source);
++    text.drawText(7, 14, "x");
++    text.end();
++    CaptureContext context{};
++    context.origScreenshot = QPixmap::fromImage(source);
++    context.origScreenshot.setDevicePixelRatio(scale);
++    context.screenshot = context.origScreenshot;
++    context.screenshot.fill(Qt::red); // Previous annotation across the edges.
++    context.mousePos = { 0, 0 };
++    SmartEraseTool tool;
++    tool.drawStart(context);
++    const QPoint end(24, 24);
++    tool.drawMove(end);
++    tool.drawEnd(end);
++    check(tool.isValid(), "large gesture discarded");
++    std::unique_ptr<CaptureTool> saved(tool.copy(nullptr));
++    QPixmap output = context.screenshot;
++    QPainter painter(&output);
++    saved->process(painter, output);
++    painter.end();
++    QImage result = output.toImage();
++    int extent = qRound(24 * scale);
++    for (int y = 0; y < 48; ++y)
++        for (int x = 0; x < 48; ++x)
++            check(result.pixel(x, y) == (x < extent && y < extent
++                    ? clean.pixel(x, y) : qRgb(255, 0, 0)), "gradient/layer/DPR");
++    context.screenshot = output;
++    context.selection = QRect(1, 1, extent - 2, extent - 2);
++    QByteArray png;
++    QBuffer buffer(&png);
++    check(context.selectedScreenshotArea().save(&buffer, "PNG"), "PNG export");
++    check(QImage::fromData(png).convertToFormat(QImage::Format_RGB32)
++          == clean.copy(context.selection), "cropped export pixels");
++    context.mousePos = end;
++    SmartEraseTool overlap;
++    overlap.drawStart(context);
++    overlap.drawMove(QPoint(2, 2));
++    overlap.drawEnd(QPoint(2, 2));
++    painter.begin(&output);
++    overlap.process(painter, output);
++    painter.end();
++    check(output.toImage() == result, "repeated reverse erase");
++}
++
++int main(int argc, char** argv)
++{
++    QApplication app(argc, argv);
++    for (qreal scale : { 1., 1.25, 1.5, 2. })
++        for (bool columns : { true, false })
++            checkLayer(scale, columns);
++    QImage image(8, 8, QImage::Format_ARGB32);
++    image.fill(Qt::blue);
++    image.setPixel(2, 2, qRgba(7, 13, 99, 40));
++    SmartEraseFill fill;
++    fill.samplePress(image, QPointF(2.5, 1.5));
++    check(fill.fallback.rgba() == qRgb(7, 13, 99), "rounding/opaque fallback");
++    image.setPixelColor(3, 7, Qt::yellow);
++    fill.samplePress(image, QPointF(3, 8));
++    check(fill.fallback == Qt::blue, "out-of-bounds press");
++    image.setPixelColor(3, 7, Qt::blue);
++    image.setPixel(0, 0, qRgba(0, 0, 255, 254));
++    fill.resolve(image, image.rect());
++    check(fill.strip.isNull(), "single alpha mismatch must force fallback");
++    QImage painted = image;
++    QPainter painter(&painted);
++    fill.paint(painter, QRectF(1, 1, 6, 6));
++    painter.end();
++    check(painted.pixelColor(2, 2) == Qt::blue && painted.pixel(0, 0) == image.pixel(0, 0),
++          "solid fill and unaffected exterior");
++    image.setPixelColor(7, 0, image.pixelColor(0, 0));
++    image.setPixelColor(7, 7, image.pixelColor(0, 0));
++    image.setPixelColor(0, 7, image.pixelColor(0, 0));
++    fill.resolve(image, image.rect());
++    check(fill.strip.size() == QSize(1, 8) && fill.strip.pixel(0, 0) == image.pixel(0, 0),
++          "column precedence and strip alpha");
++    CaptureContext context{};
++    context.origScreenshot = QPixmap(16, 16);
++    context.origScreenshot.fill(Qt::white);
++    SmartEraseTool small;
++    small.drawStart(context);
++    small.drawMove(QPoint(4, 4));
++    check(!small.isValid(), "tiny gesture");
++    small.drawMove(QPoint(1, 5));
++    check(small.isValid(), "thin gesture");
++    QImage large(7680, 4320, QImage::Format_RGB32);
++    large.fill(Qt::white);
++    QElapsedTimer timer;
++    timer.start();
++    for (int i = 0; i < 100; ++i)
++        fill.resolve(large, large.rect());
++    qInfo() << app.platformName() << "passed; 100 full 8K edge scans:" << timer.elapsed() << "ms";
++}
+-- 
+2.56.1
+

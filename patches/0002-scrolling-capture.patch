@@ -1,0 +1,1537 @@
+From f166004700e45d9f8b9ccc5bed66e31b5456b21b Mon Sep 17 00:00:00 2001
+From: odolol <362825437+odolol@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 22:49:27 -0500
+Subject: [PATCH] Capture and stitch manually scrolled Sway regions
+
+Use cursor-free wlroots screencopy into anonymous shared memory. Accept only verified vertical overlaps and open the original-resolution composite in a scrollable Flameshot annotation widget.
+---
+ src/CMakeLists.txt                            |   3 +
+ src/main.cpp                                  |  27 ++
+ src/scrollcapture/CMakeLists.txt              |  32 ++
+ .../protocols/wlr-screencopy-unstable-v1.xml  | 232 ++++++++++++
+ src/scrollcapture/scrollsession.cpp           | 353 ++++++++++++++++++
+ src/scrollcapture/scrollsession.h             |   6 +
+ src/scrollcapture/stitcheditor.cpp            |  38 ++
+ src/scrollcapture/stitcheditor.h              |  19 +
+ src/scrollcapture/verticalstitcher.cpp        | 146 ++++++++
+ src/scrollcapture/verticalstitcher.h          |  31 ++
+ src/scrollcapture/wlrregioncapture.cpp        | 285 ++++++++++++++
+ src/scrollcapture/wlrregioncapture.h          |  10 +
+ src/widgets/capture/capturewidget.cpp         |  40 +-
+ src/widgets/capture/capturewidget.h           |   5 +-
+ src/widgets/trayicon.cpp                      |  12 +
+ tests/scrollcapture/CMakeLists.txt            |   9 +
+ tests/scrollcapture/check.cpp                 |  58 +++
+ 17 files changed, 1300 insertions(+), 6 deletions(-)
+ create mode 100644 src/scrollcapture/CMakeLists.txt
+ create mode 100644 src/scrollcapture/protocols/wlr-screencopy-unstable-v1.xml
+ create mode 100644 src/scrollcapture/scrollsession.cpp
+ create mode 100644 src/scrollcapture/scrollsession.h
+ create mode 100644 src/scrollcapture/stitcheditor.cpp
+ create mode 100644 src/scrollcapture/stitcheditor.h
+ create mode 100644 src/scrollcapture/verticalstitcher.cpp
+ create mode 100644 src/scrollcapture/verticalstitcher.h
+ create mode 100644 src/scrollcapture/wlrregioncapture.cpp
+ create mode 100644 src/scrollcapture/wlrregioncapture.h
+ create mode 100644 tests/scrollcapture/CMakeLists.txt
+ create mode 100644 tests/scrollcapture/check.cpp
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 5da23a2b622cba8292178d9198d479eb4235628b..ad19ca86a9175589e51eb1070b799491b7bc55cf 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -112,6 +112,9 @@ add_subdirectory(core)
+ add_subdirectory(utils)
+ add_subdirectory(widgets)
+ add_subdirectory(tools)
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++  add_subdirectory(scrollcapture)
++endif()
+ 
+ 
+ set(FLAMESHOT_TS_FILES
+diff --git a/src/main.cpp b/src/main.cpp
+index dbc8d3bfcb610ce54c26c6ea5cf1b8854980582f..5dbd5def59e3a11f231dc5abb1df2c6255c30384 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1,6 +1,10 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // SPDX-FileCopyrightText: 2017-2019 Alejandro Sirgo Rica & Contributors
+ 
++#ifdef ENABLE_SCROLL_CAPTURE
++#include "scrollcapture/scrollsession.h"
++#endif
++
+ #ifdef USE_KDSINGLEAPPLICATION
+ #include <kdsingleapplication.h>
+ #ifdef Q_OS_UNIX
+@@ -428,6 +432,14 @@ int main(int argc, char* argv[])
+     screenNumberOption.addChecker(numericChecker, numberErr);
+ 
+     // Relationships
++#ifdef ENABLE_SCROLL_CAPTURE
++    CommandArgument scrollArgument("scroll", QObject::tr("Start scrolling capture or open its controls."));
++    CommandOption finishScroll("finish", QObject::tr("Finish and annotate the scrolling capture."));
++    CommandOption cancelScroll("cancel", QObject::tr("Cancel the scrolling capture."));
++    CommandOption scrollStatus("status", QObject::tr("Show scrolling capture progress."));
++    parser.AddArgument(scrollArgument);
++    parser.AddOptions({ finishScroll, cancelScroll, scrollStatus }, scrollArgument);
++#endif
+     parser.AddArgument(guiArgument);
+     parser.AddArgument(screenArgument);
+     parser.AddArgument(fullArgument);
+@@ -475,6 +487,21 @@ int main(int argc, char* argv[])
+     //--------------
+     Flameshot::setOrigin(Flameshot::CLI);
+     if (parser.isSet(helpOption) || parser.isSet(versionOption)) {
++#ifdef ENABLE_SCROLL_CAPTURE
++    } else if (parser.isSet(scrollArgument)) {
++        if (parser.isSet(finishScroll) + parser.isSet(cancelScroll) + parser.isSet(scrollStatus) > 1) {
++            qWarning("Choose one scrolling capture action");
++            return 1;
++        }
++        QString command = "controls";
++        if (parser.isSet(finishScroll)) command = "finish";
++        if (parser.isSet(cancelScroll)) command = "cancel";
++        if (parser.isSet(scrollStatus)) command = "status";
++        if (command == "controls") reinitializeAsQApplication(argc, argv, translator, qtTranslator);
++        int result = runScrollingCapture(command);
++        delete qApp;
++        return result;
++#endif
+     } else if (parser.isSet(launcherArgument)) { // LAUNCHER
+         reinitializeAsQApplication(argc, argv, translator, qtTranslator);
+         Flameshot* flameshot = Flameshot::instance();
+diff --git a/src/scrollcapture/CMakeLists.txt b/src/scrollcapture/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac3253a468bc756c040cc3b182f27e2a7c3cf06c
+--- /dev/null
++++ b/src/scrollcapture/CMakeLists.txt
+@@ -0,0 +1,32 @@
++find_package(PkgConfig QUIET)
++if(PkgConfig_FOUND)
++    pkg_check_modules(WAYLAND QUIET IMPORTED_TARGET GLOBAL wayland-client)
++endif()
++find_program(WAYLAND_SCANNER wayland-scanner)
++if(WAYLAND_FOUND AND WAYLAND_SCANNER)
++    set(scroll_available ON)
++endif()
++option(ENABLE_SCROLL_CAPTURE "Build Sway scrolling capture" ${scroll_available})
++if(NOT ENABLE_SCROLL_CAPTURE)
++    return()
++endif()
++if(NOT scroll_available)
++    message(FATAL_ERROR "Scrolling capture requires wayland-client and wayland-scanner")
++endif()
++set(protocol ${CMAKE_CURRENT_LIST_DIR}/protocols/wlr-screencopy-unstable-v1.xml)
++set(header ${CMAKE_CURRENT_BINARY_DIR}/screencopy-client.h)
++set(code ${CMAKE_CURRENT_BINARY_DIR}/screencopy-protocol.inc)
++add_custom_command(OUTPUT ${header} ${code}
++    COMMAND ${WAYLAND_SCANNER} client-header ${protocol} ${header}
++    COMMAND ${WAYLAND_SCANNER} private-code ${protocol} ${code}
++    DEPENDS ${protocol} VERBATIM)
++target_include_directories(flameshot PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
++add_custom_target(scroll_bindings DEPENDS ${header} ${code})
++add_dependencies(flameshot scroll_bindings)
++target_link_libraries(flameshot PkgConfig::WAYLAND)
++target_compile_definitions(flameshot PRIVATE ENABLE_SCROLL_CAPTURE)
++target_sources(flameshot PRIVATE
++    ${CMAKE_CURRENT_LIST_DIR}/scrollsession.cpp
++    ${CMAKE_CURRENT_LIST_DIR}/stitcheditor.cpp
++    ${CMAKE_CURRENT_LIST_DIR}/verticalstitcher.cpp
++    ${CMAKE_CURRENT_LIST_DIR}/wlrregioncapture.cpp)
+diff --git a/src/scrollcapture/protocols/wlr-screencopy-unstable-v1.xml b/src/scrollcapture/protocols/wlr-screencopy-unstable-v1.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..50b1b7d2a5078d5060ece783da3c1548b39dc73f
+--- /dev/null
++++ b/src/scrollcapture/protocols/wlr-screencopy-unstable-v1.xml
+@@ -0,0 +1,232 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="wlr_screencopy_unstable_v1">
++  <copyright>
++    Copyright © 2018 Simon Ser
++    Copyright © 2019 Andri Yngvason
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <description summary="screen content capturing on client buffers">
++    This protocol allows clients to ask the compositor to copy part of the
++    screen content to a client buffer.
++
++    Warning! The protocol described in this file is experimental and
++    backward incompatible changes may be made. Backward compatible changes
++    may be added together with the corresponding interface version bump.
++    Backward incompatible changes are done by bumping the version number in
++    the protocol and interface names and resetting the interface version.
++    Once the protocol is to be declared stable, the 'z' prefix and the
++    version number in the protocol and interface names are removed and the
++    interface version number is reset.
++  </description>
++
++  <interface name="zwlr_screencopy_manager_v1" version="3">
++    <description summary="manager to inform clients and begin capturing">
++      This object is a manager which offers requests to start capturing from a
++      source.
++    </description>
++
++    <request name="capture_output">
++      <description summary="capture an output">
++        Capture the next frame of an entire output.
++      </description>
++      <arg name="frame" type="new_id" interface="zwlr_screencopy_frame_v1"/>
++      <arg name="overlay_cursor" type="int"
++        summary="composite cursor onto the frame"/>
++      <arg name="output" type="object" interface="wl_output"/>
++    </request>
++
++    <request name="capture_output_region">
++      <description summary="capture an output's region">
++        Capture the next frame of an output's region.
++
++        The region is given in output logical coordinates, see
++        xdg_output.logical_size. The region will be clipped to the output's
++        extents.
++      </description>
++      <arg name="frame" type="new_id" interface="zwlr_screencopy_frame_v1"/>
++      <arg name="overlay_cursor" type="int"
++        summary="composite cursor onto the frame"/>
++      <arg name="output" type="object" interface="wl_output"/>
++      <arg name="x" type="int"/>
++      <arg name="y" type="int"/>
++      <arg name="width" type="int"/>
++      <arg name="height" type="int"/>
++    </request>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the manager">
++        All objects created by the manager will still remain valid, until their
++        appropriate destroy request has been called.
++      </description>
++    </request>
++  </interface>
++
++  <interface name="zwlr_screencopy_frame_v1" version="3">
++    <description summary="a frame ready for copy">
++      This object represents a single frame.
++
++      When created, a series of buffer events will be sent, each representing a
++      supported buffer type. The "buffer_done" event is sent afterwards to
++      indicate that all supported buffer types have been enumerated. The client
++      will then be able to send a "copy" request. If the capture is successful,
++      the compositor will send a "flags" followed by a "ready" event.
++
++      For objects version 2 or lower, wl_shm buffers are always supported, ie.
++      the "buffer" event is guaranteed to be sent.
++
++      If the capture failed, the "failed" event is sent. This can happen anytime
++      before the "ready" event.
++
++      Once either a "ready" or a "failed" event is received, the client should
++      destroy the frame.
++    </description>
++
++    <event name="buffer">
++      <description summary="wl_shm buffer information">
++        Provides information about wl_shm buffer parameters that need to be
++        used for this frame. This event is sent once after the frame is created
++        if wl_shm buffers are supported.
++      </description>
++      <arg name="format" type="uint" enum="wl_shm.format" summary="buffer format"/>
++      <arg name="width" type="uint" summary="buffer width"/>
++      <arg name="height" type="uint" summary="buffer height"/>
++      <arg name="stride" type="uint" summary="buffer stride"/>
++    </event>
++
++    <request name="copy">
++      <description summary="copy the frame">
++        Copy the frame to the supplied buffer. The buffer must have a the
++        correct size, see zwlr_screencopy_frame_v1.buffer and
++        zwlr_screencopy_frame_v1.linux_dmabuf. The buffer needs to have a
++        supported format.
++
++        If the frame is successfully copied, a "flags" and a "ready" events are
++        sent. Otherwise, a "failed" event is sent.
++      </description>
++      <arg name="buffer" type="object" interface="wl_buffer"/>
++    </request>
++
++    <enum name="error">
++      <entry name="already_used" value="0"
++        summary="the object has already been used to copy a wl_buffer"/>
++      <entry name="invalid_buffer" value="1"
++        summary="buffer attributes are invalid"/>
++    </enum>
++
++    <enum name="flags" bitfield="true">
++      <entry name="y_invert" value="1" summary="contents are y-inverted"/>
++    </enum>
++
++    <event name="flags">
++      <description summary="frame flags">
++        Provides flags about the frame. This event is sent once before the
++        "ready" event.
++      </description>
++      <arg name="flags" type="uint" enum="flags" summary="frame flags"/>
++    </event>
++
++    <event name="ready">
++      <description summary="indicates frame is available for reading">
++        Called as soon as the frame is copied, indicating it is available
++        for reading. This event includes the time at which presentation happened
++        at.
++
++        The timestamp is expressed as tv_sec_hi, tv_sec_lo, tv_nsec triples,
++        each component being an unsigned 32-bit value. Whole seconds are in
++        tv_sec which is a 64-bit value combined from tv_sec_hi and tv_sec_lo,
++        and the additional fractional part in tv_nsec as nanoseconds. Hence,
++        for valid timestamps tv_nsec must be in [0, 999999999]. The seconds part
++        may have an arbitrary offset at start.
++
++        After receiving this event, the client should destroy the object.
++      </description>
++      <arg name="tv_sec_hi" type="uint"
++           summary="high 32 bits of the seconds part of the timestamp"/>
++      <arg name="tv_sec_lo" type="uint"
++           summary="low 32 bits of the seconds part of the timestamp"/>
++      <arg name="tv_nsec" type="uint"
++           summary="nanoseconds part of the timestamp"/>
++    </event>
++
++    <event name="failed">
++      <description summary="frame copy failed">
++        This event indicates that the attempted frame copy has failed.
++
++        After receiving this event, the client should destroy the object.
++      </description>
++    </event>
++
++    <request name="destroy" type="destructor">
++      <description summary="delete this object, used or not">
++        Destroys the frame. This request can be sent at any time by the client.
++      </description>
++    </request>
++
++    <!-- Version 2 additions -->
++    <request name="copy_with_damage" since="2">
++      <description summary="copy the frame when it's damaged">
++        Same as copy, except it waits until there is damage to copy.
++      </description>
++      <arg name="buffer" type="object" interface="wl_buffer"/>
++    </request>
++
++    <event name="damage" since="2">
++      <description summary="carries the coordinates of the damaged region">
++        This event is sent right before the ready event when copy_with_damage is
++        requested. It may be generated multiple times for each copy_with_damage
++        request.
++
++        The arguments describe a box around an area that has changed since the
++        last copy request that was derived from the current screencopy manager
++        instance.
++
++        The union of all regions received between the call to copy_with_damage
++        and a ready event is the total damage since the prior ready event.
++      </description>
++      <arg name="x" type="uint" summary="damaged x coordinates"/>
++      <arg name="y" type="uint" summary="damaged y coordinates"/>
++      <arg name="width" type="uint" summary="current width"/>
++      <arg name="height" type="uint" summary="current height"/>
++    </event>
++
++    <!-- Version 3 additions -->
++    <event name="linux_dmabuf" since="3">
++      <description summary="linux-dmabuf buffer information">
++        Provides information about linux-dmabuf buffer parameters that need to
++        be used for this frame. This event is sent once after the frame is
++        created if linux-dmabuf buffers are supported.
++      </description>
++      <arg name="format" type="uint" summary="fourcc pixel format"/>
++      <arg name="width" type="uint" summary="buffer width"/>
++      <arg name="height" type="uint" summary="buffer height"/>
++    </event>
++
++    <event name="buffer_done" since="3">
++      <description summary="all buffer types reported">
++        This event is sent once after all buffer events have been sent.
++
++        The client should proceed to create a buffer of one of the supported
++        types, and send a "copy" request.
++      </description>
++    </event>
++  </interface>
++</protocol>
+diff --git a/src/scrollcapture/scrollsession.cpp b/src/scrollcapture/scrollsession.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc3281b00613c1a57aee5622058121ab278cccab
+--- /dev/null
++++ b/src/scrollcapture/scrollsession.cpp
+@@ -0,0 +1,353 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "scrollsession.h"
++#include "stitcheditor.h"
++#include "verticalstitcher.h"
++#include "wlrregioncapture.h"
++#include <QApplication>
++#include <QCryptographicHash>
++#include <QDBusConnection>
++#include <QDBusConnectionInterface>
++#include <QDBusMessage>
++#include <QDialog>
++#include <QDialogButtonBox>
++#include <QLabel>
++#include <QProcess>
++#include <QPushButton>
++#include <QScreen>
++#include <QTextStream>
++#include <QThread>
++#include <QTimer>
++#include <QVBoxLayout>
++
++namespace {
++QString serviceName()
++{
++    auto key = QCryptographicHash::hash(qgetenv("WAYLAND_DISPLAY"),
++                                        QCryptographicHash::Sha256)
++                 .toHex();
++    return "org.flameshot.Scroll.d" + QString::fromLatin1(key);
++}
++constexpr auto interface = "org.flameshot.Scroll";
++QDBusMessage remote(const QString& command)
++{
++    auto msg = QDBusMessage::createMethodCall(
++      serviceName(), "/Scroll", interface, "control");
++    msg.setAutoStartService(false);
++    msg << command;
++    return QDBusConnection::sessionBus().call(msg, QDBus::Block, 2000);
++}
++}
++
++class ScrollSession : public QObject
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.flameshot.Scroll")
++    enum State
++    {
++        Selecting,
++        Settling,
++        Recording,
++        Stopping,
++        Paused,
++        Preparing,
++        Editing
++    };
++    enum Action
++    {
++        Controls,
++        Finish,
++        Cancel
++    };
++    State state = Selecting;
++    Action pending = Controls;
++    QProcess selector;
++    QTimer settle;
++    QString output, status = tr("Select a region on one output"), workerError;
++    QRect region;
++    VerticalStitcher stitcher;
++    QThread* worker = nullptr;
++    QDialog dialog;
++    QLabel *label, *preview;
++    QPushButton *resumeButton, *finishButton;
++    bool terminalError = false;
++    int accepted = 0;
++    QImage document;
++
++public:
++    ScrollSession()
++    {
++        dialog.setWindowTitle(tr("Scrolling capture"));
++        auto* layout = new QVBoxLayout(&dialog);
++        label = new QLabel(&dialog);
++        label->setWordWrap(true);
++        preview = new QLabel(&dialog);
++        layout->addWidget(label);
++        layout->addWidget(preview);
++        auto* buttons = new QDialogButtonBox(&dialog);
++        resumeButton =
++          buttons->addButton(tr("Resume"), QDialogButtonBox::ActionRole);
++        finishButton =
++          buttons->addButton(tr("Finish"), QDialogButtonBox::AcceptRole);
++        buttons->addButton(QDialogButtonBox::Cancel);
++        layout->addWidget(buttons);
++        connect(
++          resumeButton, &QPushButton::clicked, this, &ScrollSession::resume);
++        connect(
++          finishButton, &QPushButton::clicked, this, [this] { stop(Finish); });
++        connect(
++          buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
++        connect(&dialog, &QDialog::rejected, this, [this] { stop(Cancel); });
++        settle.setSingleShot(true);
++        connect(&settle, &QTimer::timeout, this, &ScrollSession::record);
++        connect(&selector, &QProcess::finished, this, [this](int code) {
++            if (state != Selecting)
++                return;
++            if (code != 0) {
++                qApp->quit();
++                return;
++            }
++            auto fields = QString::fromUtf8(selector.readAllStandardOutput())
++                            .trimmed()
++                            .split(' ');
++            if (fields.size() != 7 || fields[3] != fields[5] ||
++                fields[4] != fields[6]) {
++                fail(tr("Select a rectangle on a single output."));
++                return;
++            }
++            output = fields[0];
++            region = QRect(fields[1].toInt(),
++                           fields[2].toInt(),
++                           fields[3].toInt(),
++                           fields[4].toInt());
++            if (region.width() < 32 || region.height() < 32) {
++                fail(tr("Region too small."));
++                return;
++            }
++            for (auto* screen : qApp->screens()) {
++                if (screen->name() != output)
++                    continue;
++                auto changed = [this] {
++                    fail(tr("Output configuration changed."));
++                };
++                connect(screen, &QScreen::geometryChanged, this, changed);
++                connect(screen, &QScreen::orientationChanged, this, changed);
++                connect(screen, &QObject::destroyed, this, changed);
++            }
++            resume();
++        });
++        connect(&selector,
++                &QProcess::errorOccurred,
++                this,
++                [this](QProcess::ProcessError e) {
++                    if (state == Selecting && e == QProcess::FailedToStart)
++                        fail(tr("Cannot start slurp."));
++                });
++    }
++    ~ScrollSession() override
++    {
++        if (worker) {
++            worker->requestInterruption();
++            worker->wait();
++        }
++    }
++    void start()
++    {
++        selector.setStandardInputFile(QProcess::nullDevice());
++        selector.start("slurp", { "-f", "%o %X %Y %w %h %W %H" });
++    }
++public slots:
++    QString control(const QString& command)
++    {
++        if (command == "status" || state == Editing)
++            return status;
++        if (state == Preparing) {
++            if (command == "cancel")
++                pending = Cancel;
++            return status;
++        }
++        if (command == "cancel")
++            stop(Cancel);
++        else if (command == "finish" && state != Selecting)
++            stop(Finish);
++        else if (command == "controls" && state != Selecting)
++            stop(Controls);
++        return status;
++    }
++
++private:
++    void fail(const QString& reason)
++    {
++        if (state == Editing || state == Preparing)
++            return;
++        terminalError = true;
++        status = reason;
++        stop(Controls);
++    }
++    void resume()
++    {
++        if (terminalError)
++            return;
++        dialog.hide();
++        QGuiApplication::sync();
++        pending = Controls;
++        state = Settling;
++        status = tr("Starting capture");
++        settle.start(250);
++    }
++    void record()
++    {
++        state = Recording;
++        status = tr("Recording — scroll slowly");
++        worker = QThread::create([this] {
++            workerError = captureRegion(output, region, [this](QImage frame) {
++                auto result = stitcher.add(frame);
++                if (result == VerticalStitcher::Limit ||
++                    result == VerticalStitcher::ChangedSize) {
++                    QMetaObject::invokeMethod(this, [this] {
++                        fail(tr("Image size changed or image budget reached."));
++                    });
++                    return false;
++                }
++                int height = stitcher.height();
++                QMetaObject::invokeMethod(this, [this, result, height] {
++                    if (result == VerticalStitcher::First ||
++                        result == VerticalStitcher::Appended)
++                        ++accepted;
++                    if (state != Recording)
++                        return;
++                    QString feedback = tr("Recording");
++                    if (result == VerticalStitcher::Uncertain)
++                        feedback =
++                          tr("No reliable overlap — scroll back slowly");
++                    if (result == VerticalStitcher::Reverse)
++                        feedback =
++                          tr("Reverse motion — return to the last position");
++                    status = tr("%1; %2 accepted frames, %3 px high")
++                               .arg(feedback)
++                               .arg(accepted)
++                               .arg(height);
++                });
++                return true;
++            });
++        });
++        worker->setParent(this);
++        connect(worker, &QThread::finished, this, [this] {
++            worker->wait();
++            worker->deleteLater();
++            worker = nullptr;
++            if (!workerError.isEmpty()) {
++                status = workerError;
++                terminalError = true;
++            }
++            complete();
++        });
++        worker->start();
++    }
++    void stop(Action action)
++    {
++        if (state == Editing)
++            return;
++        settle.stop();
++        if (state == Selecting && selector.state() != QProcess::NotRunning)
++            selector.kill();
++        if (state != Stopping || action == Cancel)
++            pending = action;
++        state = Stopping;
++        if (worker)
++            worker->requestInterruption();
++        else
++            complete();
++    }
++    void complete()
++    {
++        if (pending == Cancel) {
++            dialog.hide();
++            QTimer::singleShot(0, qApp, &QCoreApplication::quit);
++            return;
++        }
++        if (pending == Finish && stitcher.height()) {
++            dialog.hide();
++            state = Preparing;
++            status = tr("Assembling stitched image");
++            worker = QThread::create([this] { document = stitcher.finish(); });
++            worker->setParent(this);
++            connect(worker, &QThread::finished, this, [this] {
++                worker->wait();
++                worker->deleteLater();
++                worker = nullptr;
++                if (pending == Cancel) {
++                    qApp->quit();
++                    return;
++                }
++                if (document.isNull()) {
++                    status =
++                      tr("Not enough memory to open the stitched image.");
++                    pending = Controls;
++                    terminalError = true;
++                    complete();
++                    return;
++                }
++                state = Editing;
++                status = tr("Editing stitched image");
++                stitcher = {};
++                qApp->setQuitOnLastWindowClosed(true);
++                auto* editor = new StitchEditor(document);
++                document = {};
++                editor->showMaximized();
++            });
++            worker->start();
++            return;
++        }
++        state = Paused;
++        if (!terminalError && !status.startsWith(tr("Paused")))
++            status = tr("Paused: %1").arg(status);
++        label->setText(status);
++        if (!stitcher.lastFrame().isNull())
++            preview->setPixmap(QPixmap::fromImage(
++              stitcher.lastFrame().scaled(360, 240, Qt::KeepAspectRatio)));
++        dialog.layout()->setSizeConstraint(QLayout::SetFixedSize);
++        resumeButton->setEnabled(!terminalError);
++        finishButton->setEnabled(stitcher.height() > 0);
++        dialog.show();
++        dialog.raise();
++    }
++};
++
++void pauseScrollingCaptureForMenu()
++{
++    if (QDBusConnection::sessionBus().interface()->isServiceRegistered(
++          serviceName()))
++        remote("controls");
++}
++
++int runScrollingCapture(const QString& command)
++{
++    auto bus = QDBusConnection::sessionBus();
++    if (!bus.isConnected()) {
++        qWarning("No user session bus");
++        return 1;
++    }
++    if (command != "controls" || !bus.registerService(serviceName())) {
++        auto reply = remote(command);
++        if (reply.type() == QDBusMessage::ErrorMessage) {
++            qWarning("No active scrolling session");
++            return 1;
++        }
++        QTextStream(stdout)
++          << reply.arguments().value(0).toString() << Qt::endl;
++        return 0;
++    }
++    if (qApp->platformName() != "wayland" ||
++        qEnvironmentVariableIsEmpty("SWAYSOCK")) {
++        qWarning("Scrolling capture requires native Wayland on Sway");
++        return 1;
++    }
++    qApp->setQuitOnLastWindowClosed(false);
++    ScrollSession session;
++    if (!bus.registerObject(
++          "/Scroll", &session, QDBusConnection::ExportAllSlots))
++        return 1;
++    session.start();
++    return qApp->exec();
++}
++#include "scrollsession.moc"
+diff --git a/src/scrollcapture/scrollsession.h b/src/scrollcapture/scrollsession.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5004761f32b99c30e85cef5a4b00e2898466aebe
+--- /dev/null
++++ b/src/scrollcapture/scrollsession.h
+@@ -0,0 +1,6 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <QString>
++
++int runScrollingCapture(const QString& command);
++void pauseScrollingCaptureForMenu();
+diff --git a/src/scrollcapture/stitcheditor.cpp b/src/scrollcapture/stitcheditor.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6bdd1a1e8a75aa397bffefc87013e9d948d9e3d1
+--- /dev/null
++++ b/src/scrollcapture/stitcheditor.cpp
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "stitcheditor.h"
++#include "widgets/capture/capturewidget.h"
++
++StitchEditor::StitchEditor(const QImage& image)
++{
++    setAttribute(Qt::WA_DeleteOnClose);
++    setWindowTitle(tr("Flameshot — scrolling capture"));
++    m_canvas = new CaptureWidget(CaptureRequest::GRAPHICAL_MODE,
++                                 false,
++                                 viewport(),
++                                 QPixmap::fromImage(image));
++    setWidget(m_canvas);
++    connect(m_canvas, &QObject::destroyed, this, [this] {
++        m_canvas = nullptr;
++        close();
++    });
++}
++
++StitchEditor::~StitchEditor()
++{
++    if (m_canvas)
++        disconnect(m_canvas, nullptr, this, nullptr);
++}
++
++void StitchEditor::resizeEvent(QResizeEvent* event)
++{
++    QScrollArea::resizeEvent(event);
++    if (m_canvas)
++        m_canvas->updateDocumentViewport();
++}
++
++void StitchEditor::scrollContentsBy(int dx, int dy)
++{
++    QScrollArea::scrollContentsBy(dx, dy);
++    if (m_canvas)
++        m_canvas->updateDocumentViewport();
++}
+diff --git a/src/scrollcapture/stitcheditor.h b/src/scrollcapture/stitcheditor.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9dcf87277e3dbe0c85906723f603ebd328d71355
+--- /dev/null
++++ b/src/scrollcapture/stitcheditor.h
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <QScrollArea>
++class CaptureWidget;
++class QImage;
++
++class StitchEditor : public QScrollArea
++{
++public:
++    ~StitchEditor() override;
++    explicit StitchEditor(const QImage& image);
++
++protected:
++    void resizeEvent(QResizeEvent* event) override;
++    void scrollContentsBy(int dx, int dy) override;
++
++private:
++    CaptureWidget* m_canvas = nullptr;
++};
+diff --git a/src/scrollcapture/verticalstitcher.cpp b/src/scrollcapture/verticalstitcher.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..acf5b0770251b3ca1478ae6522dd0b5093547d3f
+--- /dev/null
++++ b/src/scrollcapture/verticalstitcher.cpp
+@@ -0,0 +1,146 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "verticalstitcher.h"
++#include <QHash>
++#include <QSet>
++#include <cstring>
++
++namespace {
++struct Rows
++{
++    QList<size_t> hashes;
++    QHash<size_t, QList<int>> positions;
++    Rows(const QImage& image, int margin, int bytes)
++    {
++        for (int y = 0; y < image.height(); ++y) {
++            size_t h = qHashBits(image.constScanLine(y) + margin * 4, bytes);
++            hashes.append(h);
++            positions[h].append(y);
++        }
++    }
++};
++}
++
++VerticalStitcher::Result VerticalStitcher::add(const QImage& frame)
++{
++    const int w = frame.width(), h = frame.height();
++    if (frame.format() != QImage::Format_RGB32 || frame.isNull() || w < 32 ||
++        h < 32)
++        return ChangedSize;
++    if (w > 32000 || h > 32000 || qint64(w) * h > maxPixels)
++        return Limit;
++    if (m_anchor.isNull()) {
++        m_anchor = frame;
++        m_height = h;
++        return First;
++    }
++    if (frame.size() != m_anchor.size())
++        return ChangedSize;
++    if (frame == m_anchor)
++        return Unchanged;
++
++    const int margin = qMin(qMax(2, w / 20), w / 3);
++    const int bytes = (w - 2 * margin) * 4;
++    Rows old(m_anchor, margin, bytes), now(frame, margin, bytes);
++    // Fixed chrome is useful only as an exclusion. Never use it as motion
++    // evidence.
++    int top = 0, end = h;
++    while (top < end && old.hashes[top] == now.hashes[top])
++        ++top;
++    while (end > top && old.hashes[end - 1] == now.hashes[end - 1])
++        --end;
++    const int minimum = qMax(16, h / 8);
++    if (end - top < minimum)
++        return Uncertain;
++
++    QHash<int, int> votes;
++    for (int y = top; y < end; ++y) {
++        const auto hash = now.hashes[y];
++        auto it = old.positions.constFind(hash);
++        // Blank rows and frequent periodic features cannot disambiguate motion.
++        if (it == old.positions.cend() || it->size() > 6 ||
++            now.positions.constFind(hash)->size() > 6)
++            continue;
++        for (int other : *it)
++            if (other >= top && other < end)
++                ++votes[other - y];
++    }
++    int verified = 0, seam = -1, examined = 0;
++    for (auto it = votes.cbegin(); it != votes.cend(); ++it) {
++        const int d = it.key();
++        if (it.value() < 6)
++            continue;
++        const int first = top + qMax(0, -d), last = end - qMax(0, d);
++        if (last - first < minimum)
++            continue;
++        if (++examined > 64)
++            return Uncertain;
++        int equal = 0, blocks = 0, candidateSeam = -1;
++        QSet<size_t> distinct;
++        for (int y = first; y < last; ++y) {
++            if (old.hashes[y + d] != now.hashes[y])
++                continue;
++            ++equal;
++            auto hash = now.hashes[y];
++            if (old.positions.constFind(hash)->size() > 6 ||
++                now.positions.constFind(hash)->size() > 6)
++                continue;
++            distinct.insert(hash);
++            blocks |= 1 << (3 * (y - first) / (last - first));
++            // Pick an exact seam as close to the middle of the overlap as
++            // possible.
++            if (y + d >= m_tail &&
++                (candidateSeam < 0 ||
++                 qAbs(2 * y - first - last) <
++                   qAbs(2 * candidateSeam - first - last)) &&
++                !memcmp(m_anchor.constScanLine(y + d) + 4 * margin,
++                        frame.constScanLine(y) + 4 * margin,
++                        bytes))
++                candidateSeam = y;
++        }
++        if (equal * 100 < (last - first) * 92 || distinct.size() < 4 ||
++            blocks != 7)
++            continue;
++        if (verified != 0 || d == 0)
++            return Uncertain;
++        verified = d;
++        seam = candidateSeam;
++    }
++    if (verified < 0)
++        return Reverse;
++    if (!verified || seam < 0)
++        return Uncertain;
++    if (m_height + verified > 32000 ||
++        qint64(m_height + verified) * w > maxPixels)
++        return Limit;
++    int keep = seam + verified - m_tail;
++    if (keep > 0) {
++        auto strip = m_anchor.copy(0, m_tail, w, keep);
++        if (strip.isNull())
++            return Limit;
++        m_strips.append(strip);
++    }
++    m_height += verified;
++    m_tail = seam;
++    m_anchor = frame;
++    return Appended;
++}
++
++QImage VerticalStitcher::finish() const
++{
++    if (m_strips.isEmpty() && !m_tail)
++        return m_anchor;
++    QImage image(m_anchor.width(), m_height, QImage::Format_RGB32);
++    if (image.isNull())
++        return {};
++    int dest = 0;
++    auto append = [&](const QImage& part, int start) {
++        for (int y = start; y < part.height(); ++y)
++            memcpy(image.scanLine(dest++),
++                   part.constScanLine(y),
++                   size_t(image.width()) * 4);
++    };
++    for (const auto& strip : m_strips)
++        append(strip, 0);
++    append(m_anchor, m_tail);
++    return image;
++}
+diff --git a/src/scrollcapture/verticalstitcher.h b/src/scrollcapture/verticalstitcher.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b33c61b2b8c33a2fe675388f89bcf295581b304f
+--- /dev/null
++++ b/src/scrollcapture/verticalstitcher.h
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <QImage>
++#include <QList>
++
++class VerticalStitcher
++{
++public:
++    enum Result
++    {
++        First,
++        Appended,
++        Unchanged,
++        Reverse,
++        Uncertain,
++        Limit,
++        ChangedSize
++    };
++    Result add(const QImage& frame);
++    QImage finish() const;
++    const QImage& lastFrame() const { return m_anchor; }
++    int height() const { return m_height; }
++    static constexpr qint64 maxPixels = 32 * 1024 * 1024;
++
++private:
++    // Completed rows, followed by the uncommitted tail of the accepted frame.
++    QList<QImage> m_strips;
++    QImage m_anchor;
++    int m_tail = 0;
++    int m_height = 0;
++};
+diff --git a/src/scrollcapture/wlrregioncapture.cpp b/src/scrollcapture/wlrregioncapture.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..188e5a688a7f1e3e3045372cf6123beca01067d7
+--- /dev/null
++++ b/src/scrollcapture/wlrregioncapture.cpp
+@@ -0,0 +1,285 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "wlrregioncapture.h"
++#include "screencopy-client.h"
++// Generated protocol metadata, compiled once with the client declarations.
++#include "screencopy-protocol.inc"
++#include "verticalstitcher.h"
++#include <QElapsedTimer>
++#include <QThread>
++#include <cerrno>
++#include <cstring>
++#include <map>
++#include <poll.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++namespace {
++struct Output
++{
++    wl_output* proxy;
++    QString name;
++    int transform = 0;
++};
++
++struct Capture
++{
++    wl_display* display = wl_display_connect(nullptr);
++    wl_registry* registry = nullptr;
++    zwlr_screencopy_manager_v1* manager = nullptr;
++    zwlr_screencopy_frame_v1* frame = nullptr;
++    wl_shm* shm = nullptr;
++    wl_buffer* buffer = nullptr;
++    std::map<uint32_t, Output> outputs;
++    uint32_t selected = 0;
++    uchar* pixels = nullptr;
++    size_t mappedBytes = 0;
++    uint32_t width = 0, height = 0, stride = 0, format = 0, flags = 0;
++    bool ready = false, first = true;
++    QString error;
++
++    ~Capture()
++    {
++        if (frame)
++            zwlr_screencopy_frame_v1_destroy(frame);
++        if (buffer)
++            wl_buffer_destroy(buffer);
++        if (manager)
++            zwlr_screencopy_manager_v1_destroy(manager);
++        if (shm)
++            wl_shm_destroy(shm);
++        for (auto& item : outputs)
++            wl_output_release(item.second.proxy);
++        if (registry)
++            wl_registry_destroy(registry);
++        if (display)
++            wl_display_disconnect(display);
++        if (pixels)
++            munmap(pixels, mappedBytes);
++    }
++
++    bool dispatch()
++    {
++        if (QThread::currentThread()->isInterruptionRequested() ||
++            !error.isEmpty())
++            return false;
++        int flushed = wl_display_flush(display);
++        pollfd fd{ wl_display_get_fd(display), POLLIN, 0 };
++        if (flushed < 0 && errno == EAGAIN)
++            fd.events |= POLLOUT;
++        int count = poll(&fd, 1, 40);
++        if ((count < 0 && errno != EINTR) ||
++            (fd.revents & (POLLERR | POLLHUP)) ||
++            (fd.revents & POLLIN && wl_display_dispatch(display) < 0) ||
++            wl_display_get_error(display)) {
++            error = "Wayland connection lost";
++            return false;
++        }
++        return true;
++    }
++
++    bool syncRegistry()
++    {
++        bool done = false;
++        const wl_callback_listener listener{
++            [](void* data, wl_callback*, uint32_t) {
++                *static_cast<bool*>(data) = true;
++            }
++        };
++        auto* callback = wl_display_sync(display);
++        wl_callback_add_listener(callback, &listener, &done);
++        QElapsedTimer timeout;
++        timeout.start();
++        while (!done && timeout.elapsed() < 3000 && dispatch()) {
++        }
++        wl_callback_destroy(callback);
++        return done;
++    }
++    void offer(uint32_t fmt, uint32_t w, uint32_t h, uint32_t pitch)
++    {
++        if (buffer) {
++            if (w != width || h != height || pitch != stride || fmt != format)
++                error = "Output buffer changed during capture";
++            return;
++        }
++        if (fmt != WL_SHM_FORMAT_XRGB8888 && fmt != WL_SHM_FORMAT_ARGB8888 &&
++            fmt != WL_SHM_FORMAT_XBGR8888 && fmt != WL_SHM_FORMAT_ABGR8888) {
++            error = "Unsupported screencopy SHM pixel format";
++            return;
++        }
++        const quint64 bytes = quint64(pitch) * h;
++        if (!w || !h || w > 32000 || h > 32000 || pitch < w * 4 ||
++            bytes > 4 * VerticalStitcher::maxPixels) {
++            error = "Cannot allocate capture buffer within the image budget";
++            return;
++        }
++        int fd = memfd_create("flameshot-scroll", MFD_CLOEXEC);
++        if (fd < 0) {
++            error = "Cannot open anonymous SHM file";
++            return;
++        }
++        void* address = MAP_FAILED;
++        if (ftruncate(fd, bytes) == 0)
++            address =
++              mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        if (address == MAP_FAILED) {
++            close(fd);
++            error = "Cannot map screencopy buffer";
++            return;
++        }
++        pixels = static_cast<uchar*>(address);
++        mappedBytes = bytes;
++        wl_shm_pool* pool = wl_shm_create_pool(shm, fd, int(bytes));
++        close(fd);
++        buffer = wl_shm_pool_create_buffer(pool, 0, w, h, pitch, fmt);
++        wl_shm_pool_destroy(pool);
++        width = w;
++        height = h;
++        stride = pitch;
++        format = fmt;
++    }
++};
++
++const wl_output_listener outputListener{
++    [](void* data,
++       wl_output*,
++       int32_t,
++       int32_t,
++       int32_t,
++       int32_t,
++       int32_t,
++       const char*,
++       const char*,
++       int32_t transform) {
++        static_cast<Output*>(data)->transform = transform;
++    },
++    [](void*, wl_output*, uint32_t, int32_t, int32_t, int32_t) {},
++    [](void*, wl_output*) {},
++    [](void*, wl_output*, int32_t) {},
++    [](void* data, wl_output*, const char* name) {
++        static_cast<Output*>(data)->name = QString::fromUtf8(name);
++    },
++    [](void*, wl_output*, const char*) {}
++};
++const wl_registry_listener registryListener{
++    [](void* data,
++       wl_registry* reg,
++       uint32_t id,
++       const char* type,
++       uint32_t version) {
++        auto& c = *static_cast<Capture*>(data);
++        if (!strcmp(type, "wl_output") && version >= 4) {
++            auto* proxy = static_cast<wl_output*>(
++              wl_registry_bind(reg, id, &wl_output_interface, 4));
++            auto it = c.outputs.emplace(id, Output{ proxy, {} }).first;
++            wl_output_add_listener(proxy, &outputListener, &it->second);
++        } else if (!strcmp(type, "wl_shm")) {
++            c.shm = static_cast<wl_shm*>(
++              wl_registry_bind(reg, id, &wl_shm_interface, 1));
++        } else if (!strcmp(type, "zwlr_screencopy_manager_v1") &&
++                   version >= 3) {
++            c.manager =
++              static_cast<zwlr_screencopy_manager_v1*>(wl_registry_bind(
++                reg, id, &zwlr_screencopy_manager_v1_interface, 3));
++        }
++    },
++    [](void* data, wl_registry*, uint32_t id) {
++        auto& c = *static_cast<Capture*>(data);
++        if (id == c.selected)
++            c.error = "Selected output disconnected";
++        auto it = c.outputs.find(id);
++        if (it != c.outputs.end()) {
++            wl_output_release(it->second.proxy);
++            c.outputs.erase(it);
++        }
++    }
++};
++const zwlr_screencopy_frame_v1_listener frameListener{
++    [](void* data,
++       auto*,
++       uint32_t format,
++       uint32_t w,
++       uint32_t h,
++       uint32_t stride) {
++        static_cast<Capture*>(data)->offer(format, w, h, stride);
++    },
++    [](void* data, auto*, uint32_t flags) {
++        static_cast<Capture*>(data)->flags = flags;
++    },
++    [](void* data, auto*, uint32_t, uint32_t, uint32_t) {
++        static_cast<Capture*>(data)->ready = true;
++    },
++    [](void* data, auto*) {
++        static_cast<Capture*>(data)->error =
++          "Compositor rejected screencopy frame";
++    },
++    [](void*, auto*, uint32_t, uint32_t, uint32_t, uint32_t) {},
++    [](void*, auto*, uint32_t, uint32_t, uint32_t) {},
++    [](void* data, auto* frame) {
++        auto& c = *static_cast<Capture*>(data);
++        if (!c.buffer) {
++            if (c.error.isEmpty())
++                c.error = "No supported SHM buffer offered";
++            return;
++        }
++        if (!c.error.isEmpty())
++            return;
++        if (c.first)
++            zwlr_screencopy_frame_v1_copy(frame, c.buffer);
++        else
++            zwlr_screencopy_frame_v1_copy_with_damage(frame, c.buffer);
++    }
++};
++}
++
++QString captureRegion(const QString& output,
++                      QRect region,
++                      const std::function<bool(QImage)>& consume)
++{
++    Capture c;
++    if (!c.display)
++        return "Cannot connect to Wayland";
++    c.registry = wl_display_get_registry(c.display);
++    wl_registry_add_listener(c.registry, &registryListener, &c);
++    // Round trips are confined to startup on the private worker connection.
++    if (!c.syncRegistry() || !c.syncRegistry() || !c.manager || !c.shm)
++        return "Sway screencopy v3 and wl_shm are required";
++    for (const auto& [id, info] : c.outputs)
++        if (info.name == output)
++            c.selected = id;
++    if (!c.selected)
++        return "Selected output is no longer available";
++    while (!QThread::currentThread()->isInterruptionRequested()) {
++        if (c.outputs.at(c.selected).transform != WL_OUTPUT_TRANSFORM_NORMAL)
++            return "Rotated or flipped output is not supported";
++        c.frame = zwlr_screencopy_manager_v1_capture_output_region(
++          c.manager,
++          0,
++          c.outputs.at(c.selected).proxy,
++          region.x(),
++          region.y(),
++          region.width(),
++          region.height());
++        zwlr_screencopy_frame_v1_add_listener(c.frame, &frameListener, &c);
++        c.ready = false;
++        while (!c.ready && c.dispatch()) {
++        }
++        if (!c.error.isEmpty() || !c.ready ||
++            QThread::currentThread()->isInterruptionRequested())
++            break;
++        QImage view(
++          c.pixels, c.width, c.height, c.stride, QImage::Format_RGB32);
++        QImage owned = (c.format == WL_SHM_FORMAT_ABGR8888 ||
++                        c.format == WL_SHM_FORMAT_XBGR8888)
++                         ? view.rgbSwapped()
++                         : view.copy();
++        if (c.flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT)
++            owned = owned.mirrored(false, true);
++        zwlr_screencopy_frame_v1_destroy(c.frame);
++        c.frame = nullptr;
++        if (!consume(std::move(owned)))
++            break;
++        c.first = false;
++        QThread::msleep(75);
++    }
++    return c.error;
++}
+diff --git a/src/scrollcapture/wlrregioncapture.h b/src/scrollcapture/wlrregioncapture.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c538a3f78c6c6ff0261dfeec662ffc32fae6f71c
+--- /dev/null
++++ b/src/scrollcapture/wlrregioncapture.h
+@@ -0,0 +1,10 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <QImage>
++#include <QString>
++#include <functional>
++
++// Runs on an interruptible QThread. The callback owns its upright pixel copy.
++QString captureRegion(const QString& output,
++                      QRect logicalRegion,
++                      const std::function<bool(QImage)>& consume);
+diff --git a/src/widgets/capture/capturewidget.cpp b/src/widgets/capture/capturewidget.cpp
+index f4fc7ac315f7181c6d14fa07d1fc28730761e006..5d3f16e742a8ae2131480a04dbc98e584145c385 100644
+--- a/src/widgets/capture/capturewidget.cpp
++++ b/src/widgets/capture/capturewidget.cpp
+@@ -54,8 +54,10 @@ auto const MOUSE_WHEEL_TRESHOLD = 60;
+ 
+ CaptureWidget::CaptureWidget(const CaptureRequest& req,
+                              bool fullScreen,
+-                             QWidget* parent)
++                             QWidget* parent,
++                             const QPixmap& document)
+   : QWidget(parent)
++  , m_imageDocument(!document.isNull())
+   , m_toolSizeByKeyboard(0)
+   , m_mouseIsClicked(false)
+   , m_captureDone(false)
+@@ -113,7 +115,12 @@ CaptureWidget::CaptureWidget(const CaptureRequest& req,
+     // Top left of the whole set of screens
+     QPoint topLeft(0, 0);
+ #endif
+-    if (fullScreen) {
++    if (m_imageDocument) {
++        m_context.origScreenshot = document;
++        m_context.screenshot = document;
++        setFixedSize(document.size());
++        m_context.request.setInitialSelection(rect());
++    } else if (fullScreen) {
+         bool ok = true;
+         int preSelectedMonitor;
+         if (req.hasSelectedMonitor()) {
+@@ -321,9 +328,11 @@ CaptureWidget::~CaptureWidget()
+         lastRegion.setBottom(lastRegion.bottom() * scale);
+         lastRegion.setLeft(lastRegion.left() * scale);
+         lastRegion.setRight(lastRegion.right() * scale);
+-        setLastRegion(lastRegion);
++        if (!m_imageDocument)
++            setLastRegion(lastRegion);
+         QRect geometry(m_context.selection);
+-        geometry.setTopLeft(geometry.topLeft() + m_context.widgetOffset);
++        if (!m_imageDocument)
++            geometry.setTopLeft(geometry.topLeft() + m_context.widgetOffset);
+         Flameshot::instance()->exportCapture(
+           pixmap(), geometry, m_context.request);
+     } else {
+@@ -1134,6 +1143,10 @@ void CaptureWidget::keyReleaseEvent(QKeyEvent* e)
+ 
+ void CaptureWidget::wheelEvent(QWheelEvent* e)
+ {
++    if (m_imageDocument && !(e->modifiers() & Qt::ControlModifier)) {
++        e->ignore(); // Let the scroll area navigate the document.
++        return;
++    }
+     /* Mouse scroll usually gives value 120, not more or less, just how many
+      * times.
+      * Touchpad gives the value 2 or more (usually 2-8), it doesn't give
+@@ -1170,6 +1183,20 @@ void CaptureWidget::wheelEvent(QWheelEvent* e)
+     setToolSize(m_context.toolSize + toolSizeOffset);
+ }
+ 
++void CaptureWidget::updateDocumentViewport()
++{
++    if (!m_imageDocument || !parentWidget() || !m_panel)
++        return;
++    QRect visible(mapFromParent(QPoint()), parentWidget()->size());
++    visible = visible.intersected(rect());
++    if (visible.isEmpty())
++        return;
++    m_buttonHandler->updateScreenRegions(visible);
++    m_buttonHandler->updatePosition(visible);
++    m_panel->setFixedHeight(visible.height());
++    m_panel->move(visible.topLeft());
++}
++
+ void CaptureWidget::resizeEvent(QResizeEvent* e)
+ {
+     QWidget::resizeEvent(e);
+@@ -1369,7 +1396,10 @@ void CaptureWidget::initSelection()
+                 m_captureDone = true;
+                 close();
+             }
+-            m_buttonHandler->updatePosition(m_selection->geometry());
++            if (m_imageDocument)
++                updateDocumentViewport();
++            else
++                m_buttonHandler->updatePosition(m_selection->geometry());
+             m_buttonHandler->show();
+         } else {
+             m_buttonHandler->hide();
+diff --git a/src/widgets/capture/capturewidget.h b/src/widgets/capture/capturewidget.h
+index fafd5d865ed7d52539fb4486bc14aa03119ac59b..be0ae885ea3e4bdcc394a4e8a808ab70e52b599e 100644
+--- a/src/widgets/capture/capturewidget.h
++++ b/src/widgets/capture/capturewidget.h
+@@ -50,7 +50,9 @@ class CaptureWidget : public QWidget
+ public:
+     explicit CaptureWidget(const CaptureRequest& req,
+                            bool fullScreen = true,
+-                           QWidget* parent = nullptr);
++                           QWidget* parent = nullptr,
++                           const QPixmap& document = {});
++    void updateDocumentViewport();
+     ~CaptureWidget();
+ 
+     QPixmap pixmap();
+@@ -162,6 +164,7 @@ private:
+     // Class members
+ 
+     // Context information
++    bool m_imageDocument;
+     CaptureContext m_context;
+     QScreen* m_selectedScreen = nullptr;
+ 
+diff --git a/src/widgets/trayicon.cpp b/src/widgets/trayicon.cpp
+index e449ecc748757b8383487f2d05a16a125dfe4d8a..8c98dfc4ed03c83bd6ed29a1c1327e649a2ffe0a 100644
+--- a/src/widgets/trayicon.cpp
++++ b/src/widgets/trayicon.cpp
+@@ -1,4 +1,8 @@
+ #include "trayicon.h"
++#ifdef ENABLE_SCROLL_CAPTURE
++#include "scrollcapture/scrollsession.h"
++#include <QProcess>
++#endif
+ #include "core/capturerequest.h"
+ #include "core/flameshot.h"
+ #include "core/flameshotdaemon.h"
+@@ -191,6 +195,14 @@ void TrayIcon::initMenu()
+             &Flameshot::openSavePath);
+ 
+     m_menu->addAction(m_captureAction);
++#ifdef ENABLE_SCROLL_CAPTURE
++    if (qApp->platformName() == "wayland" && !qEnvironmentVariableIsEmpty("SWAYSOCK")) {
++        connect(m_menu, &QMenu::aboutToShow, this, &pauseScrollingCaptureForMenu);
++        m_menu->addAction(tr("Scrolling Capture…"), this, [] {
++            QProcess::startDetached(QCoreApplication::applicationFilePath(), { "scroll" });
++        });
++    }
++#endif
+     m_menu->addAction(m_launcherAction);
+     m_menu->addSeparator();
+ #ifdef ENABLE_IMGUR
+diff --git a/tests/scrollcapture/CMakeLists.txt b/tests/scrollcapture/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0fa0e0717c4311c63fdc0998b58ca8a51231292
+--- /dev/null
++++ b/tests/scrollcapture/CMakeLists.txt
+@@ -0,0 +1,9 @@
++cmake_minimum_required(VERSION 3.22)
++project(scroll_tests LANGUAGES CXX)
++find_package(Qt6 REQUIRED COMPONENTS Gui)
++set(src ../../src/scrollcapture)
++add_executable(check-stitcher check.cpp ${src}/verticalstitcher.cpp)
++target_include_directories(check-stitcher PRIVATE ${src})
++target_link_libraries(check-stitcher PRIVATE Qt6::Gui)
++enable_testing()
++add_test(NAME stitcher COMMAND check-stitcher)
+diff --git a/tests/scrollcapture/check.cpp b/tests/scrollcapture/check.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2aaf2c2ae7cab05c91d48db0009c2b82dc528193
+--- /dev/null
++++ b/tests/scrollcapture/check.cpp
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "verticalstitcher.h"
++#include <QPainter>
++#include <QRandomGenerator>
++
++static void check(bool condition, const char* reason)
++{
++    if (!condition)
++        qFatal("%s", reason);
++}
++
++int main()
++{
++    QImage page(124, 33000, QImage::Format_RGB32);
++    QRandomGenerator random(1953);
++    for (int y = 0; y < page.height(); ++y)
++        for (int x = 0; x < page.width(); ++x)
++            page.setPixel(x, y, random.generate() | 0xff000000);
++    auto frame = [&](int offset, int height = 270) {
++        auto image = page.copy(0, offset, page.width(), height);
++        QPainter p(&image);
++        p.fillRect(0, 0, image.width(), 22, Qt::blue);
++        p.fillRect(0, height - 18, image.width(), 18, Qt::yellow);
++        return image;
++    };
++    using S = VerticalStitcher;
++    S stitch;
++    check(stitch.add(frame(0)) == S::First, "first");
++    for (int y : { 1, 29, 123, 192 })
++        check(stitch.add(frame(y)) == S::Appended, "variable displacement");
++    check(stitch.add(frame(192)) == S::Unchanged, "duplicate");
++    check(stitch.add(frame(123)) == S::Reverse, "reverse");
++    check(stitch.add(frame(800)) == S::Uncertain, "no overlap");
++    check(stitch.add(frame(222)) == S::Appended, "reconnect");
++    check(stitch.finish() == frame(0, 492),
++          "pixel-exact header, body and footer");
++    auto animated = frame(240);
++    animated.setPixelColor(52, 140, Qt::red);
++    check(stitch.add(animated) == S::Appended, "isolated animation");
++    QImage pattern = page.copy(0, 0, 124, 270);
++    for (int y = 0; y < 270; ++y)
++        memcpy(pattern.scanLine(y), page.constScanLine(y % 12), 124 * 4);
++    S repeated;
++    repeated.add(pattern);
++    const auto baseline = repeated.finish();
++    for (int y = 0; y < 270; ++y)
++        memcpy(pattern.scanLine(y), page.constScanLine((y + 3) % 12), 124 * 4);
++    check(repeated.add(pattern) == S::Uncertain &&
++            repeated.finish() == baseline,
++          "ambiguous periodic rows");
++    S longShot;
++    longShot.add(frame(0));
++    int y = 0;
++    for (; y + 270 + 100 <= 32000; y += 100)
++        check(longShot.add(frame(y + 100)) == S::Appended, "long capture");
++    check(longShot.add(frame(y + 100)) == S::Limit, "dimension limit");
++    check(longShot.finish() == frame(0, y + 270), "long capture exact");
++}
+-- 
+2.56.1
+
