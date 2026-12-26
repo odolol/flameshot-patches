@@ -1,4 +1,4 @@
-From f166004700e45d9f8b9ccc5bed66e31b5456b21b Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: odolol <362825437+odolol@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 22:49:27 -0500
 Subject: [PATCH] Capture and stitch manually scrolled Sway regions
@@ -1315,7 +1315,7 @@ index 0000000000000000000000000000000000000000..c538a3f78c6c6ff0261dfeec662ffc32
 +                      QRect logicalRegion,
 +                      const std::function<bool(QImage)>& consume);
 diff --git a/src/widgets/capture/capturewidget.cpp b/src/widgets/capture/capturewidget.cpp
-index f4fc7ac315f7181c6d14fa07d1fc28730761e006..5d3f16e742a8ae2131480a04dbc98e584145c385 100644
+index 6d6772b7ebb10cc984d048576d992834b2288b6e..d11c809fea6bf2002cbcd1634ddf78c0bedee3d0 100644
 --- a/src/widgets/capture/capturewidget.cpp
 +++ b/src/widgets/capture/capturewidget.cpp
 @@ -54,8 +54,10 @@ auto const MOUSE_WHEEL_TRESHOLD = 60;

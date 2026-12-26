@@ -1,4 +1,4 @@
-From 133025e647d07c48898ab5fa7916d60a62171b6e Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: odolol <362825437+odolol@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 21:07:52 -0500
 Subject: [PATCH] Add Smart Erase as an edge-matching rectangle annotation
@@ -80,7 +80,7 @@ index ed8de18bb2312f0c0a1935a09a10ce1f04255490..499b3b16b44dd4cecebd7e30baf1ca25
  target_sources(flameshot PRIVATE circlecount/circlecounttool.h circlecount/circlecounttool.cpp)
  target_sources(flameshot PRIVATE copy/copytool.h copy/copytool.cpp)
 diff --git a/src/tools/capturetool.h b/src/tools/capturetool.h
-index 337299ef66d3e67f89b3d2f5ba28f592b949444b..20669615cb0a294c36058886bbcd06d1a04e49fd 100644
+index 2eb793dba90682caf5630d4981888e86bb7b26cd..07fd5be5038c2ae6b9c4173c0957899cda6c9b20 100644
 --- a/src/tools/capturetool.h
 +++ b/src/tools/capturetool.h
 @@ -52,6 +52,7 @@ public:
@@ -331,10 +331,10 @@ index 785c01f4c4bea396ac23cbaad4be7712629fb856..0f953c3456416a54066f15288937af60
          if_TYPE_return_TOOL(TYPE_PIN, PinTool);
          if_TYPE_return_TOOL(TYPE_TEXT, TextTool);
 diff --git a/src/utils/confighandler.cpp b/src/utils/confighandler.cpp
-index 4fe3b73a5a683589b21c2bd11b0f52c7ec638603..38377c4c25b9cd3c7cc1da9ca56077ffefcc8c06 100644
+index 51b0ae1b3175a5d9a1f0562fc5f78a807e7cbc7d..335b592e8ccaabaf74187b2272e8eda81d68ad9d 100644
 --- a/src/utils/confighandler.cpp
 +++ b/src/utils/confighandler.cpp
-@@ -179,6 +179,7 @@ static QMap<QString, QSharedPointer<KeySequence>> recognizedShortcuts = {
+@@ -176,6 +176,7 @@ static QMap<QString, QSharedPointer<KeySequence>> recognizedShortcuts = {
      SHORTCUT("TYPE_OPEN_APP"            ,   "Ctrl+O"                ),
  #endif
      SHORTCUT("TYPE_PIXELATE"            ,   "B"                     ),
@@ -343,18 +343,18 @@ index 4fe3b73a5a683589b21c2bd11b0f52c7ec638603..38377c4c25b9cd3c7cc1da9ca56077ff
      SHORTCUT("TYPE_REDO"                ,   "Ctrl+Shift+Z"          ),
      SHORTCUT("TYPE_TEXT"                ,   "T"                     ),
 diff --git a/src/widgets/capture/capturetoolbutton.cpp b/src/widgets/capture/capturetoolbutton.cpp
-index 2a3eaaf9a16174e215c260c27940f6ccf3504549..4e12a4987389afc9516ea761d5dc8c99b335986c 100644
+index 7a92ef78c1c8708c06549ca343ab1e9813c74a4e..084ad4f26689d20d521b4dce669329d054a7e41f 100644
 --- a/src/widgets/capture/capturetoolbutton.cpp
 +++ b/src/widgets/capture/capturetoolbutton.cpp
-@@ -138,6 +138,7 @@ static std::map<CaptureTool::Type, int> buttonTypeOrder
-       { CaptureTool::TYPE_MARKER, 6 }, { CaptureTool::TYPE_TEXT, 7 },
-       { CaptureTool::TYPE_PIXELATE, 8 }, { CaptureTool::TYPE_INVERT, 9 },
-       { CaptureTool::TYPE_CIRCLECOUNT, 10 },
-+      { CaptureTool::TYPE_SMART_ERASE, 11 },
-       { CaptureTool::TYPE_MOVESELECTION, 12 }, { CaptureTool::TYPE_UNDO, 13 },
-       { CaptureTool::TYPE_REDO, 14 }, { CaptureTool::TYPE_COPY, 15 },
-       { CaptureTool::TYPE_SAVE, 16 },
-@@ -169,6 +170,7 @@ QList<CaptureTool::Type> CaptureToolButton::iterableButtonTypes = {
+@@ -136,6 +136,7 @@ static std::map<CaptureTool::Type, int> buttonTypeOrder{
+     { CaptureTool::TYPE_PIXELATE, 8 },
+     { CaptureTool::TYPE_INVERT, 9 },
+     { CaptureTool::TYPE_CIRCLECOUNT, 10 },
++    { CaptureTool::TYPE_SMART_ERASE, 11 },
+     { CaptureTool::TYPE_MOVESELECTION, 12 },
+     { CaptureTool::TYPE_UNDO, 13 },
+     { CaptureTool::TYPE_REDO, 14 },
+@@ -171,6 +172,7 @@ QList<CaptureTool::Type> CaptureToolButton::iterableButtonTypes = {
      CaptureTool::TYPE_RECTANGLE,     CaptureTool::TYPE_CIRCLE,
      CaptureTool::TYPE_MARKER,        CaptureTool::TYPE_TEXT,
      CaptureTool::TYPE_CIRCLECOUNT,   CaptureTool::TYPE_PIXELATE,
@@ -363,7 +363,7 @@ index 2a3eaaf9a16174e215c260c27940f6ccf3504549..4e12a4987389afc9516ea761d5dc8c99
      CaptureTool::TYPE_UNDO,          CaptureTool::TYPE_REDO,
      CaptureTool::TYPE_COPY,          CaptureTool::TYPE_SAVE,
 diff --git a/src/widgets/capture/capturewidget.cpp b/src/widgets/capture/capturewidget.cpp
-index f4fc7ac315f7181c6d14fa07d1fc28730761e006..a33f894c0f78fd6c68334dd91590ec0e13b3d649 100644
+index 6d6772b7ebb10cc984d048576d992834b2288b6e..111496dc7c03198524b401b870eb13e0c172404c 100644
 --- a/src/widgets/capture/capturewidget.cpp
 +++ b/src/widgets/capture/capturewidget.cpp
 @@ -889,6 +889,13 @@ void CaptureWidget::mousePressEvent(QMouseEvent* e)
